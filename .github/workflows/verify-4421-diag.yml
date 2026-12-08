@@ -1,0 +1,84 @@
+name: verify-4421-diag
+
+# Diagnostic lane for the shellquote.t:43 eval round-trip family.
+# Stacks #4406 + #4414 + #4421 on f3a92eadf and patches the real
+# modernish shellquote.t to dump the failing qstring bytes right
+# before the eval that rejects it. Fork-only; not upstream CI.
+
+on:
+  push:
+    branches:
+      - ci/diag-sq2
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: verify-4421-diag-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  modernish:
+    name: shellquote.t:43 qstring dump (GNU 5.3.20 vs rubash)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build rubash (release)
+        run: cargo build --release
+
+      - name: Fetch GNU 5.3.20 oracle (bash53 artifact)
+        uses: actions/download-artifact@v4
+        with:
+          name: bash53
+          run-id: 48015163207
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}
+
+      - name: Unpack oracle
+        run: tar xzf "$RUNNER_TEMP/bash53.tgz" -C "$RUNNER_TEMP" && "$RUNNER_TEMP/bash53/bin/bash" --version | head -1
+
+      - name: Checkout modernish 63bdae02
+        run: |
+          git clone --quiet https://github.com/modernish/modernish.git modernish
+          git -C modernish checkout --quiet 63bdae02eeda8ae2ffb9b517cf26a6f4fd52e180
+
+      - name: Instrument shellquote (tst dump + module branch markers)
+        run: |
+          cd modernish
+          python3 "$GITHUB_WORKSPACE/ci/patch_sq.py"
+
+      - name: Run GNU baseline (bash 5.3.20)
+        run: |
+          cd modernish
+          G="$RUNNER_TEMP/bash53/bin/bash"
+          set +e
+          MSH_SHELL="$G" "$G" bin/modernish --test -t 'shellquote:1' > "$RUNNER_TEMP/gnu.log" 2>&1
+          rc=$?
+          echo "GNU_RC=$rc" | tee "$RUNNER_TEMP/gnu.rc"
+          tail -20 "$RUNNER_TEMP/gnu.log" || true
+
+      - name: Run rubash
+        run: |
+          cd modernish
+          R="$GITHUB_WORKSPACE/target/release/rubash"
+          set +e
+          MSH_SHELL="$R" "$R" bin/modernish --test -t 'shellquote:1' > "$RUNNER_TEMP/rubash.log" 2>&1
+          rc=$?
+          echo "RUBASH_RC=$rc" | tee "$RUNNER_TEMP/rubash.rc"
+          tail -60 "$RUNNER_TEMP/rubash.log" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shellquote-diag
+          path: |
+            ${{ runner.temp }}/gnu.log
+            ${{ runner.temp }}/gnu.rc
+            ${{ runner.temp }}/rubash.log
+            ${{ runner.temp }}/rubash.rc
