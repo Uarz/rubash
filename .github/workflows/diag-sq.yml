@@ -1,0 +1,75 @@
+name: diag-sq
+
+# Diagnostic lane for rubash#2902 shellquote.t:43 (eval round-trip).
+# Base: f3a92eadf + #4406 + #4414 + #4416. Runs the real modernish
+# `shellquote` module on Linux under the self-built GNU 5.3.20 oracle
+# and under rubash, dumping the first failing qstring bytes.
+# Fork-only; not part of upstream CI.
+
+on:
+  push:
+    branches:
+      - ci/diag-sq
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: diag-sq-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  diag:
+    name: shellquote eval round-trip diagnosis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build rubash (release)
+        run: cargo build --release
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bash53
+          run-id: 47986954651
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}
+
+      - name: Unpack oracle
+        run: tar xzf "$RUNNER_TEMP/bash53.tgz" -C "$RUNNER_TEMP" && "$RUNNER_TEMP/bash53/bin/bash" --version | head -1
+
+      - name: Checkout modernish 63bdae02
+        run: |
+          git clone --quiet https://github.com/modernish/modernish.git modernish
+          git -C modernish checkout --quiet 63bdae02eeda8ae2ffb9b517cf26a6f4fd52e180
+
+      - name: Diagnose under GNU 5.3.20
+        run: |
+          cd modernish
+          G="$RUNNER_TEMP/bash53/bin/bash"
+          set +e
+          MSH_SHELL="$G" "$G" bin/modernish -c "$(cat ../ci/sqdiag.sh)" > "$RUNNER_TEMP/gnu.diag" 2>&1
+          echo "GNU_DIAG_RC=$?"
+          cat "$RUNNER_TEMP/gnu.diag"
+
+      - name: Diagnose under rubash
+        run: |
+          cd modernish
+          R="$GITHUB_WORKSPACE/target/release/rubash"
+          set +e
+          MSH_SHELL="$R" "$R" bin/modernish -c "$(cat ../ci/sqdiag.sh)" > "$RUNNER_TEMP/rubash.diag" 2>&1
+          echo "RUBASH_DIAG_RC=$?"
+          cat "$RUNNER_TEMP/rubash.diag"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sqdiag-logs
+          path: |
+            ${{ runner.temp }}/gnu.diag
+            ${{ runner.temp }}/rubash.diag
