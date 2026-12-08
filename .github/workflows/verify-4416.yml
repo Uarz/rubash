@@ -1,0 +1,104 @@
+name: verify-4416
+
+# Slim Linux lane for rubash#4416 (and the #2902 modernish position):
+# GNU bash 5.3.20 oracle + modernish --test on the fix commit. Lives
+# only on the fork's ci/verify-4416 branch; not part of upstream CI.
+
+on:
+  push:
+    branches:
+      - ci/verify-4416
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-4416-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  oracle:
+    name: build GNU bash 5.3.20 oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Build GNU bash 5.3.20
+        run: |
+          set -eux
+          mkdir -p "$RUNNER_TEMP/bash53"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -O https://ftpmirror.gnu.org/bash/bash-5.3.tar.gz
+          tar xf bash-5.3.tar.gz
+          cd bash-5.3
+          for p in $(seq -w 1 20); do
+            n=$(printf '%03d' "$((10#$p))")
+            curl -fsSL --retry 5 --retry-all-errors -o "bash53-$n" "https://ftpmirror.gnu.org/bash/bash-5.3-patches/bash53-$n"
+            patch -p0 < "bash53-$n"
+          done
+          ./configure --prefix="$RUNNER_TEMP/bash53" --without-bash-malloc
+          make -j"$(nproc)"
+          make install
+          "$RUNNER_TEMP/bash53/bin/bash" --version | head -1
+          tar czf "$RUNNER_TEMP/bash53.tgz" -C "$RUNNER_TEMP" bash53
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bash53
+          path: ${{ runner.temp }}/bash53.tgz
+
+  modernish:
+    name: modernish --test (GNU 5.3.20 vs rubash)
+    needs: oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build rubash (release)
+        run: cargo build --release
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bash53
+          path: ${{ runner.temp }}
+
+      - name: Unpack oracle
+        run: tar xzf "$RUNNER_TEMP/bash53.tgz" -C "$RUNNER_TEMP" && "$RUNNER_TEMP/bash53/bin/bash" --version | head -1
+
+      - name: Checkout modernish 63bdae02
+        run: |
+          git clone --quiet https://github.com/modernish/modernish.git modernish
+          git -C modernish checkout --quiet 63bdae02eeda8ae2ffb9b517cf26a6f4fd52e180
+
+      - name: Run GNU baseline (bash 5.3.20)
+        run: |
+          cd modernish
+          G="$RUNNER_TEMP/bash53/bin/bash"
+          set +e
+          MSH_SHELL="$G" "$G" bin/modernish --test > "$RUNNER_TEMP/gnu.log" 2>&1
+          rc=$?
+          echo "GNU_RC=$rc" | tee "$RUNNER_TEMP/gnu.rc"
+          tail -40 "$RUNNER_TEMP/gnu.log" || true
+
+      - name: Run rubash
+        run: |
+          cd modernish
+          R="$GITHUB_WORKSPACE/target/release/rubash"
+          set +e
+          MSH_SHELL="$R" "$R" bin/modernish --test > "$RUNNER_TEMP/rubash.log" 2>&1
+          rc=$?
+          echo "RUBASH_RC=$rc" | tee "$RUNNER_TEMP/rubash.rc"
+          tail -40 "$RUNNER_TEMP/rubash.log" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: modernish-logs
+          path: |
+            ${{ runner.temp }}/gnu.log
+            ${{ runner.temp }}/gnu.rc
+            ${{ runner.temp }}/rubash.log
+            ${{ runner.temp }}/rubash.rc
