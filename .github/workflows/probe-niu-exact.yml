@@ -77,7 +77,7 @@ jobs:
 
           def run(label, cmd):
               print("==== %s ====" % label)
-              b = pexpect.spawn(cmd, maxread=20000, cwd=testdir, env=env,
+              b = pexpect.spawn(" ".join(cmd), maxread=20000, cwd=testdir, env=env,
                                 encoding="utf-8", dimensions=(24, 240),
                                 timeout=10)
               b.delaybeforesend = 0
@@ -121,7 +121,15 @@ jobs:
               time.sleep(2)
               b.send(MAGIC)
               time.sleep(2)
-              out = b.read_nonblocking(size=8000, timeout=3) or ""
+              out = ""
+              while True:
+                  try:
+                      piece = b.read_nonblocking(size=8000, timeout=1)
+                  except Exception:
+                      break
+                  if not piece:
+                      break
+                  out += piece
               stage("TAB completion + MAGIC", out)
               b.close(force=True)
 
