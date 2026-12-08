@@ -1,0 +1,137 @@
+name: probe-niu-exact
+
+# One-shot diagnostic: replay the bash-completion 2.18.0 conftest fixture
+# sequence against niu (niubash) on a pty -- spawn -> expect '/@' ->
+# source config/bashrc -> expect '\r\n/@' -> echo $? status probe -> TAB
+# completion + MAGIC_MARK -- and dump the exact byte stream at each stage,
+# raw and through the eco relay. Fork-only; lives on probe/reedline so it
+# does not re-trigger the verify-ecosuite lane.
+
+on:
+  push:
+    branches:
+      - probe/reedline
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Uarz/rubash
+          ref: ci/verify-ecosuite
+          path: rubash
+
+      - uses: actions/checkout@v4
+        with:
+          repository: unixwin/niubash
+          ref: master
+          path: niubash
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build niu (release)
+        run: (cd niubash && cargo build --release --bin niu)
+
+      - name: Install pexpect
+        run: pip install pexpect
+
+      - name: Clone bash-completion 2.18.0
+        run: git clone --depth 1 --branch 2.18.0 https://github.com/scop/bash-completion bash-completion
+
+      - name: Replay conftest fixture stages on a pty
+        timeout-minutes: 15
+        run: |
+          set +e
+          timeout 600 python - <<'PY' | tee niu-exact-probe.txt
+          import os, sys, time
+          import pexpect
+
+          PS1 = "/@"
+          MAGIC = "__MaGiC-maRKz-NEtXZVZfKC__"
+          suite = os.path.abspath("bash-completion")
+          testdir = os.path.join(suite, "test")
+          niu = os.path.abspath("niubash/target/release/niu")
+          relay = os.path.abspath("rubash/scripts/ecosuite-bash-completion-relay.py")
+
+          env = os.environ.copy()
+          env.update(
+              SRCDIR=testdir, SRCDIRABS=testdir, PS1=PS1,
+              INPUTRC=os.path.join(testdir, "config/inputrc"),
+              TERM="dumb", LC_COLLATE="C",
+              HISTFILE="/tmp/bc-hist",
+          )
+
+          def stage(label, text):
+              print("--", label, "--")
+              print("BYTES:", repr(text[-1500:]))
+
+          def run(label, cmd):
+              print("==== %s ====" % label)
+              b = pexpect.spawn(cmd, maxread=20000, cwd=testdir, env=env,
+                                encoding="utf-8", dimensions=(24, 240),
+                                timeout=10)
+              b.delaybeforesend = 0
+              try:
+                  b.expect_exact(PS1)
+                  stage("spawn expect PS1", b.before + PS1)
+              except Exception as e:
+                  stage("spawn expect PS1 FAILED: %r" % (e,), b.before)
+                  b.close(force=True)
+                  return
+              rc = os.path.join(testdir, "config/bashrc")
+              cmdc = "source '%s'" % rc
+              b.sendline(cmdc)
+              try:
+                  b.expect_exact(cmdc)
+                  stage("bashrc echo", b.before)
+              except Exception as e:
+                  stage("bashrc echo FAILED: %r" % (e,), b.before)
+              try:
+                  b.expect_exact("\r\n" + PS1)
+                  stage("bashrc prompt (literal CRLF+PS1 OK)", b.before)
+              except Exception as e:
+                  stage("bashrc prompt FAILED: %r" % (e,), b.before)
+              bc = os.path.join(suite, "bash_completion")
+              cmdc = "source '%s'" % bc
+              b.sendline(cmdc)
+              try:
+                  b.expect_exact(cmdc)
+                  b.expect_exact("\r\n" + PS1)
+                  stage("bash_completion prompt", b.before)
+              except Exception as e:
+                  stage("bash_completion FAILED: %r" % (e,), b.before)
+              b.sendline("complete -W 'arp ifconfig ip' foo")
+              try:
+                  b.expect_exact("complete -W 'arp ifconfig ip' foo")
+                  b.expect_exact("\r\n" + PS1)
+                  stage("complete -W prompt", b.before)
+              except Exception as e:
+                  stage("complete -W FAILED: %r" % (e,), b.before)
+              b.send("foo \t")
+              time.sleep(2)
+              b.send(MAGIC)
+              time.sleep(2)
+              out = b.read_nonblocking(size=8000, timeout=3) or ""
+              stage("TAB completion + MAGIC", out)
+              b.close(force=True)
+
+          run("raw niu", [niu, "--norc"])
+          run("relay niu", [sys.executable, relay, niu, "--norc"])
+          PY
+          echo "EXACT_PROBE_RC=$?"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: niu-exact-probe
+          path: niu-exact-probe.txt
