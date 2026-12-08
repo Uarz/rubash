@@ -1,0 +1,101 @@
+name: probe-niu-pty
+
+# One-shot diagnostic: what does niu (niubash) emit on a bare pty and
+# through the eco relay with the completion suite's env (PS1=/@,
+# TERM=dumb, 24x240)? The suite syncs every fixture on "expect_exact('/@')";
+# if niu never yields that prompt the 30 s pexpect timeout makes the run
+# look hung. Fork-only.
+
+on:
+  push:
+    branches:
+      - ci/verify-ecosuite
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rubash
+
+      - uses: actions/checkout@v4
+        with:
+          repository: unixwin/niubash
+          ref: master
+          path: niubash
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build niu (release)
+        run: (cd niubash && cargo build --release --bin niu)
+
+      - name: Install pexpect
+        run: pip install pexpect
+
+      - name: Probe niu on a pty
+        timeout-minutes: 10
+        run: |
+          set +e
+          niu --version
+          niu -c 'echo NIUC_OK; echo "PS1=[$PS1]"'
+          timeout 300 python - <<'PY' | tee niu-probe.txt
+          import os, pty, select, subprocess, sys, time, fcntl, termios, struct
+
+          def run(argv, label, sends=[]):
+              m, s = pty.openpty()
+              fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 240, 0, 0))
+              p = subprocess.Popen(argv, stdin=s, stdout=s, stderr=s, env=env,
+                                   preexec_fn=os.setsid, close_fds=True)
+              os.close(s)
+              buf = b""
+              def drain(t):
+                  nonlocal buf
+                  end = time.time() + t
+                  while time.time() < end:
+                      r, _, _ = select.select([m], [], [], 0.2)
+                      if not r:
+                          continue
+                      try:
+                          d = os.read(m, 65536)
+                      except OSError:
+                          return
+                      if not d:
+                          return
+                      buf += d
+              drain(3)
+              for send in sends:
+                  try:
+                      os.write(m, send)
+                  except OSError:
+                      pass
+                  drain(4)
+              print("==", label, "==")
+              print("BYTES:", repr(buf[-4000:]))
+              p.kill()
+              os.close(m)
+
+          env = os.environ.copy()
+          env.update(PS1="/@", PS2="> ", TERM="dumb",
+                     INPUTRC="/dev/null", HISTFILE=os.devnull)
+          niu = os.path.abspath("niubash/target/release/niu")
+          relay = os.path.abspath("rubash/scripts/ecosuite-bash-completion-relay.py")
+          run([niu, "--norc"], "raw niu --norc", [b"echo PROBE_OK\n"])
+          run([sys.executable, relay, niu, "--norc"], "relay niu --norc", [b"echo PROBE_OK\n"])
+          PY
+          echo "PROBE_RC=$?"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: niu-probe
+          path: niu-probe.txt
