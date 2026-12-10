@@ -1,11 +1,10 @@
 name: verify-4509-sq
 
-# Verification lane for rubash#4509: bracket expressions mixing a
-# backslash-quoted `"` with a `\\` member must match a literal
-# backslash (GNU pathexp.c:212 re-emits the escaped backslash as
-# `\\`). Runs the real modernish shellquote.t under GNU Bash 5.3.20
-# and under the branch build, plus the #4509 probe matrix.
-# Fork-only; not upstream CI.
+# Verification lane for rubash#4509 + follow-up diagnosis of the next
+# shellquote death point (`_Msh_qV: unbound variable` at tst line 43).
+# Runs the real modernish shellquote.t under GNU Bash 5.3.20 and the
+# branch build, with a fork-only tst patch dumping each eval-fallback
+# level's qstring bytes. Fork-only; not upstream CI.
 
 on:
   push:
@@ -31,8 +30,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build rubash (release)
-        run: cargo build --release
+      - name: Build rubash (debug, logic-identical)
+        run: cargo build
 
       - name: Fetch GNU 5.3.20 oracle
         uses: actions/download-artifact@v4
@@ -51,19 +50,39 @@ jobs:
 
       - name: Probe matrix under rubash
         run: |
-          ./target/release/rubash ci/probes4509.sh | tee "$RUNNER_TEMP/probes.rubash.log"
+          ./target/debug/rubash ci/probes4509.sh | tee "$RUNNER_TEMP/probes.rubash.log"
 
       - name: Checkout modernish 63bdae02
         run: |
           git clone --quiet https://github.com/modernish/modernish.git modernish
           git -C modernish checkout --quiet 63bdae02eeda8ae2ffb9b517cf26a6f4fd52e180
 
+      - name: Patch tst dump (fork-only diagnosis)
+        run: |
+          python3 - <<'PY'
+          p = 'modernish/lib/modernish/tst/shellquote.t'
+          src = open(p).read()
+          lines = src.split('\n')
+          out = []
+          done = False
+          for l in lines:
+              out.append(l)
+              if not done and l.strip() == 'while gt lvl-=1 0; do':
+                  ind = l[:len(l) - len(l.lstrip())]
+                  out.append(ind + '\tprintf "BACKLVL=%s LEN=%s\\n" "$lvl" "${#qstring}" >&2')
+                  out.append(ind + '\tprintf "%s" "$qstring" | od -An -c >&2')
+                  done = True
+          assert done
+          open(p, 'w').write('\n'.join(out))
+          print('patched', p)
+          PY
+
       - name: Run GNU baseline (bash 5.3.20)
         run: |
           cd modernish
           G="$RUNNER_TEMP/bash53/bin/bash"
           set +e
-          MSH_SHELL="$G" "$G" bin/modernish --test -t 'shellquote:1' > "$RUNNER_TEMP/gnu.log" 2>&1
+          MSH_SHELL="$G" "$G" bin/modernish --test -t 'shellquote:1' > "$RUNNER_TEMP/gnu.log" 2> "$RUNNER_TEMP/gnu.err"
           rc=$?
           echo "GNU_RC=$rc" | tee "$RUNNER_TEMP/gnu.rc"
           tail -20 "$RUNNER_TEMP/gnu.log" || true
@@ -71,9 +90,9 @@ jobs:
       - name: Run rubash
         run: |
           cd modernish
-          R="$GITHUB_WORKSPACE/target/release/rubash"
+          R="$GITHUB_WORKSPACE/target/debug/rubash"
           set +e
-          MSH_SHELL="$R" "$R" bin/modernish --test -t 'shellquote:1' > "$RUNNER_TEMP/rubash.log" 2>&1
+          MSH_SHELL="$R" "$R" bin/modernish --test -t 'shellquote:1' > "$RUNNER_TEMP/rubash.log" 2> "$RUNNER_TEMP/rubash.err"
           rc=$?
           echo "RUBASH_RC=$rc" | tee "$RUNNER_TEMP/rubash.rc"
           tail -60 "$RUNNER_TEMP/rubash.log" || true
@@ -86,6 +105,8 @@ jobs:
             ${{ runner.temp }}/probes.gnu.log
             ${{ runner.temp }}/probes.rubash.log
             ${{ runner.temp }}/gnu.log
+            ${{ runner.temp }}/gnu.err
             ${{ runner.temp }}/gnu.rc
             ${{ runner.temp }}/rubash.log
+            ${{ runner.temp }}/rubash.err
             ${{ runner.temp }}/rubash.rc
