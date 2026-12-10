@@ -1,0 +1,99 @@
+name: verify-posparam
+
+# Differential lane for modernish posparam.t / posparam_spc.t
+# (GNU Bash 5.3.20 vs rubash), targeting the #2902 posparam FAIL group
+# (posparam 008/009/010/057, posparam_spc 008/009/041).
+# Fork-only diagnostic; not upstream CI.
+
+on:
+  push:
+    branches:
+      - ci/diag-posparam
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: verify-posparam-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  posparam:
+    name: posparam.t + posparam_spc.t (GNU 5.3.20 vs rubash)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build rubash (debug, logic-identical)
+        run: cargo build
+
+      - name: Fetch GNU 5.3.20 oracle
+        uses: actions/download-artifact@v4
+        with:
+          name: bash53
+          run-id: 48015163207
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}
+
+      - name: Unpack oracle
+        run: tar xzf "$RUNNER_TEMP/bash53.tgz" -C "$RUNNER_TEMP" && "$RUNNER_TEMP/bash53/bin/bash" --version | head -1
+
+      - name: Checkout modernish 63bdae02
+        run: |
+          git clone --quiet https://github.com/modernish/modernish.git modernish
+          git -C modernish checkout --quiet 63bdae02eeda8ae2ffb9b517cf26a6f4fd52e180
+
+      - name: GNU posparam.t
+        run: |
+          cd modernish
+          G="$RUNNER_TEMP/bash53/bin/bash"
+          set +e
+          MSH_SHELL="$G" "$G" bin/modernish --test -t posparam > "$RUNNER_TEMP/gnu.posparam.log" 2>&1
+          echo "GNU_PP_RC=$?" | tee "$RUNNER_TEMP/gnu.posparam.rc"
+          tail -40 "$RUNNER_TEMP/gnu.posparam.log" || true
+
+      - name: GNU posparam_spc.t
+        run: |
+          cd modernish
+          G="$RUNNER_TEMP/bash53/bin/bash"
+          set +e
+          MSH_SHELL="$G" "$G" bin/modernish --test -t posparam_spc > "$RUNNER_TEMP/gnu.posparam_spc.log" 2>&1
+          echo "GNU_PPS_RC=$?" | tee "$RUNNER_TEMP/gnu.posparam_spc.rc"
+          tail -40 "$RUNNER_TEMP/gnu.posparam_spc.log" || true
+
+      - name: rubash posparam.t
+        run: |
+          cd modernish
+          R="$GITHUB_WORKSPACE/target/debug/rubash"
+          set +e
+          MSH_SHELL="$R" "$R" bin/modernish --test -t posparam > "$RUNNER_TEMP/rubash.posparam.log" 2>&1
+          echo "RUBASH_PP_RC=$?" | tee "$RUNNER_TEMP/rubash.posparam.rc"
+          tail -60 "$RUNNER_TEMP/rubash.posparam.log" || true
+
+      - name: rubash posparam_spc.t
+        run: |
+          cd modernish
+          R="$GITHUB_WORKSPACE/target/debug/rubash"
+          set +e
+          MSH_SHELL="$R" "$R" bin/modernish --test -t posparam_spc > "$RUNNER_TEMP/rubash.posparam_spc.log" 2>&1
+          echo "RUBASH_PPS_RC=$?" | tee "$RUNNER_TEMP/rubash.posparam_spc.rc"
+          tail -60 "$RUNNER_TEMP/rubash.posparam_spc.log" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: posparam-diff
+          path: |
+            ${{ runner.temp }}/gnu.posparam.log
+            ${{ runner.temp }}/gnu.posparam.rc
+            ${{ runner.temp }}/gnu.posparam_spc.log
+            ${{ runner.temp }}/gnu.posparam_spc.rc
+            ${{ runner.temp }}/rubash.posparam.log
+            ${{ runner.temp }}/rubash.posparam.rc
+            ${{ runner.temp }}/rubash.posparam_spc.log
+            ${{ runner.temp }}/rubash.posparam_spc.rc
