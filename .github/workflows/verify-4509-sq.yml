@@ -1,0 +1,91 @@
+name: verify-4509-sq
+
+# Verification lane for rubash#4509: bracket expressions mixing a
+# backslash-quoted `"` with a `\\` member must match a literal
+# backslash (GNU pathexp.c:212 re-emits the escaped backslash as
+# `\\`). Runs the real modernish shellquote.t under GNU Bash 5.3.20
+# and under the branch build, plus the #4509 probe matrix.
+# Fork-only; not upstream CI.
+
+on:
+  push:
+    branches:
+      - ci/diag-4509
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: verify-4509-sq-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  shellquote:
+    name: shellquote.t + #4509 probes (GNU 5.3.20 vs rubash)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build rubash (release)
+        run: cargo build --release
+
+      - name: Fetch GNU 5.3.20 oracle
+        uses: actions/download-artifact@v4
+        with:
+          name: bash53
+          run-id: 48015163207
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}
+
+      - name: Unpack oracle
+        run: tar xzf "$RUNNER_TEMP/bash53.tgz" -C "$RUNNER_TEMP" && "$RUNNER_TEMP/bash53/bin/bash" --version | head -1
+
+      - name: Probe matrix under GNU
+        run: |
+          "$RUNNER_TEMP/bash53/bin/bash" ci/probes4509.sh | tee "$RUNNER_TEMP/probes.gnu.log"
+
+      - name: Probe matrix under rubash
+        run: |
+          ./target/release/rubash ci/probes4509.sh | tee "$RUNNER_TEMP/probes.rubash.log"
+
+      - name: Checkout modernish 63bdae02
+        run: |
+          git clone --quiet https://github.com/modernish/modernish.git modernish
+          git -C modernish checkout --quiet 63bdae02eeda8ae2ffb9b517cf26a6f4fd52e180
+
+      - name: Run GNU baseline (bash 5.3.20)
+        run: |
+          cd modernish
+          G="$RUNNER_TEMP/bash53/bin/bash"
+          set +e
+          MSH_SHELL="$G" "$G" bin/modernish --test -t 'shellquote:1' > "$RUNNER_TEMP/gnu.log" 2>&1
+          rc=$?
+          echo "GNU_RC=$rc" | tee "$RUNNER_TEMP/gnu.rc"
+          tail -20 "$RUNNER_TEMP/gnu.log" || true
+
+      - name: Run rubash
+        run: |
+          cd modernish
+          R="$GITHUB_WORKSPACE/target/release/rubash"
+          set +e
+          MSH_SHELL="$R" "$R" bin/modernish --test -t 'shellquote:1' > "$RUNNER_TEMP/rubash.log" 2>&1
+          rc=$?
+          echo "RUBASH_RC=$rc" | tee "$RUNNER_TEMP/rubash.rc"
+          tail -60 "$RUNNER_TEMP/rubash.log" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shellquote-4509
+          path: |
+            ${{ runner.temp }}/probes.gnu.log
+            ${{ runner.temp }}/probes.rubash.log
+            ${{ runner.temp }}/gnu.log
+            ${{ runner.temp }}/gnu.rc
+            ${{ runner.temp }}/rubash.log
+            ${{ runner.temp }}/rubash.rc
